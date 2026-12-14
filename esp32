@@ -1,0 +1,267 @@
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <MFRC522.h>
+#include <hd44780.h>
+#include <hd44780ioClass/hd44780_I2Cexp.h>
+
+// ========== WIFI ==========
+const char* WIFI_SSID = "YOUR_WIFI_NAME";
+const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+
+// ========== GOOGLE APPS SCRIPT ==========
+const char* WEB_APP_URL =
+"https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec";
+
+const char* SECRET_KEY = "YOUR_PRIVATE_SECRET_KEY";
+
+// ========== PINS ==========
+#define SS_PIN 5
+#define RST_PIN 27
+
+#define LCD_SDA 21
+#define LCD_SCL 22
+
+#define TRIG_PIN 32
+#define ECHO_PIN 33
+
+MFRC522 rfid(SS_PIN, RST_PIN);
+hd44780_I2Cexp lcd;
+
+const int DETECT_DISTANCE = 100;
+const unsigned long SCAN_DELAY = 5000;
+
+unsigned long lastScanTime = 0;
+bool firstScan = true;
+
+// ========== LCD ==========
+void showMessage(String line1, String line2) {
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print(line1.substring(0, 16));
+
+  lcd.setCursor(0, 1);
+  lcd.print(line2.substring(0, 16));
+}
+
+// ========== ULTRASONIC ==========
+float getDistance() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  long duration = pulseIn(ECHO_PIN, HIGH, 25000);
+
+  if (duration == 0) return -1;
+
+  return duration * 0.0343 / 2;
+}
+
+// ========== RFID UID ==========
+String getCardUID() {
+  String uid = "";
+
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) {
+      uid += "0";
+    }
+
+    uid += String(rfid.uid.uidByte[i], HEX);
+  }
+
+  uid.toUpperCase();
+
+  return uid;
+}
+
+// ========== UNKNOWN CARD ==========
+void showUnknownCard(String uid) {
+
+  Serial.println("==========================");
+  Serial.println("UNKNOWN CARD");
+  Serial.println("UID: " + uid);
+  Serial.println("==========================");
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("UNKNOWN CARD");
+
+  lcd.setCursor(0, 1);
+  lcd.print(uid.substring(0, 16));
+
+  delay(30000);
+}
+
+// ========== GOOGLE SHEETS ==========
+void sendAttendance(String uid) {
+
+  if (WiFi.status() != WL_CONNECTED) {
+    showMessage("WiFi Disconnected", "Check connection");
+    return;
+  }
+
+  showMessage("Card Detected", "Please wait...");
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+
+  String url = String(WEB_APP_URL) +
+               "?key=" + SECRET_KEY +
+               "&uid=" + uid;
+
+  http.setFollowRedirects(
+    HTTPC_STRICT_FOLLOW_REDIRECTS
+  );
+
+  if (!http.begin(client, url)) {
+    showMessage("Connection Error", "Try again");
+    return;
+  }
+
+  http.setTimeout(15000);
+
+  int httpCode = http.GET();
+
+  if (httpCode > 0) {
+
+    String response = http.getString();
+
+    Serial.println(response);
+
+    JsonDocument doc;
+
+    DeserializationError error =
+      deserializeJson(doc, response);
+
+    if (error) {
+
+      showMessage("Server Error", "Invalid response");
+
+    } else {
+
+      bool success = doc["success"] | false;
+
+      if (success) {
+
+        String name = doc["name"] | "Student";
+        String status = doc["status"] | "";
+
+        showMessage(name, "Punched " + status);
+
+        Serial.println("Student: " + name);
+        Serial.println("Status: " + status);
+
+      } else {
+
+        String message = doc["message"] | "Scan failed";
+
+        if (message == "Unknown card") {
+          showUnknownCard(uid);
+        } else {
+          showMessage("Attendance Error", message);
+          Serial.println(message);
+        }
+      }
+    }
+
+  } else {
+
+    showMessage("Server Error", "Check internet");
+
+    Serial.println(http.errorToString(httpCode));
+  }
+
+  http.end();
+}
+
+// ========== SETUP ==========
+void setup() {
+
+  Serial.begin(115200);
+
+  // LCD
+  Wire.begin(LCD_SDA, LCD_SCL);
+
+  lcd.begin(16, 2);
+  lcd.backlight();
+
+  showMessage("RFID Attendance", "Starting...");
+
+  // Ultrasonic
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  // RFID
+  SPI.begin(18, 19, 23, SS_PIN);
+  rfid.PCD_Init();
+
+  // WiFi
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  showMessage("Connecting WiFi", "Please wait...");
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+  Serial.println("WiFi Connected!");
+
+  showMessage("WiFi Connected", "System Ready");
+
+  delay(2000);
+}
+
+// ========== MAIN LOOP ==========
+void loop() {
+
+  float distance = getDistance();
+
+  bool detected =
+    (distance > 0 && distance <= DETECT_DISTANCE);
+
+  if (!detected) {
+    showMessage("Waiting for", "Attendance...");
+    delay(200);
+    return;
+  }
+
+  showMessage("Welcome!", "Please Punch In");
+
+  if (rfid.PICC_IsNewCardPresent() &&
+      rfid.PICC_ReadCardSerial()) {
+
+    unsigned long now = millis();
+
+    String uid = getCardUID();
+
+    Serial.println("Card UID: " + uid);
+
+    if (firstScan || now - lastScanTime >= SCAN_DELAY) {
+
+      firstScan = false;
+      lastScanTime = now;
+
+      sendAttendance(uid);
+    }
+
+    rfid.PICC_HaltA();
+    rfid.PCD_StopCrypto1();
+
+    delay(1500);
+  }
+
+  delay(100);
+}
