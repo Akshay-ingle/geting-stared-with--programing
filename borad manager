@@ -1,0 +1,4 @@
+ MFRC522
+ hd44780
+ArduinoJson
+ ESP32 by Espressif Systems (Boards Manager)
