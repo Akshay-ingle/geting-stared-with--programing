@@ -1,0 +1,410 @@
+
+const CONFIG = {
+  TIMEZONE: "Asia/Kolkata",
+
+  // Create a NEW private secret key
+  SECRET_KEY: "CREATE_YOUR_OWN_PRIVATE_KEY",
+
+  COOLDOWN_MS: 5000,
+
+  ATTENDANCE: "Attendance",
+  STUDENTS: "Students",
+  ABSENT: "Absent Students"
+};
+
+const ATTENDANCE_HEADERS = [
+  "Date", "Time", "Card UID", "Student ID",
+  "First Name", "Last Name", "Class", "Phone", "Status"
+];
+
+const STUDENT_HEADERS = [
+  "Card UID", "Student ID", "First Name",
+  "Last Name", "Class", "Phone"
+];
+
+const ABSENT_HEADERS = [
+  "Student ID", "First Name", "Last Name", "Class", "Phone"
+];
+
+// ========== INITIAL SETUP ==========
+function setup() {
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  ss.setSpreadsheetTimeZone(CONFIG.TIMEZONE);
+
+  const attendance = getOrCreateSheet(ss, CONFIG.ATTENDANCE);
+  const students = getOrCreateSheet(ss, CONFIG.STUDENTS);
+  const absent = getOrCreateSheet(ss, CONFIG.ABSENT);
+
+  prepareSheet(attendance, ATTENDANCE_HEADERS);
+  prepareSheet(students, STUDENT_HEADERS);
+  prepareSheet(absent, ABSENT_HEADERS);
+
+  attendance.setColumnWidths(1, 9, 120);
+  students.setColumnWidths(1, 6, 130);
+  absent.setColumnWidths(1, 5, 140);
+
+  attendance.getRange("A:A").setNumberFormat("yyyy-mm-dd");
+  attendance.getRange("B:B").setNumberFormat("HH:mm:ss");
+
+  updateAbsentList();
+
+  SpreadsheetApp.flush();
+
+  Logger.log("Attendance system is ready!");
+}
+
+// ========== CREATE SHEETS ==========
+function getOrCreateSheet(ss, name) {
+
+  let sheet = ss.getSheetByName(name);
+
+  if (!sheet) {
+    sheet = ss.insertSheet(name);
+  }
+
+  return sheet;
+}
+
+// ========== HEADERS ==========
+function prepareSheet(sheet, headers) {
+
+  sheet.getRange(1, 1, 1, headers.length)
+    .setValues([headers])
+    .setBackground("#FFFF00")
+    .setFontWeight("bold")
+    .setHorizontalAlignment("center");
+
+  sheet.setFrozenRows(1);
+
+  if (!sheet.getFilter()) {
+    sheet.getRange(
+      1, 1,
+      Math.max(sheet.getLastRow(), 1),
+      headers.length
+    ).createFilter();
+  }
+}
+
+// ========== NORMALIZE UID ==========
+function normalizeUID(uid) {
+
+  return String(uid || "")
+    .replace(/[^a-fA-F0-9]/g, "")
+    .toUpperCase();
+}
+
+// ========== JSON RESPONSE ==========
+function jsonResponse(data) {
+
+  return ContentService
+    .createTextOutput(JSON.stringify(data))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+// ========== DATE HELPER ==========
+function getToday() {
+
+  return Utilities.formatDate(
+    new Date(),
+    CONFIG.TIMEZONE,
+    "yyyy-MM-dd"
+  );
+}
+
+// ========== MAIN ESP32 REQUEST ==========
+function doGet(e) {
+
+  try {
+
+    if (!e || !e.parameter) {
+      return jsonResponse({
+        success: false,
+        message: "Missing parameters"
+      });
+    }
+
+    const key = e.parameter.key || "";
+    const uid = normalizeUID(e.parameter.uid);
+
+    if (key !== CONFIG.SECRET_KEY) {
+      return jsonResponse({
+        success: false,
+        message: "Unauthorized"
+      });
+    }
+
+    if (!uid) {
+      return jsonResponse({
+        success: false,
+        message: "Missing card UID"
+      });
+    }
+
+    const lock = LockService.getScriptLock();
+
+    if (!lock.tryLock(10000)) {
+      return jsonResponse({
+        success: false,
+        message: "System busy. Please scan again."
+      });
+    }
+
+    try {
+      return processAttendance(uid);
+    } finally {
+      lock.releaseLock();
+    }
+
+  } catch (error) {
+
+    return jsonResponse({
+      success: false,
+      message: String(error)
+    });
+  }
+}
+
+// ========== PROCESS ATTENDANCE ==========
+function processAttendance(uid) {
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  const students = ss.getSheetByName(CONFIG.STUDENTS);
+  const attendance = ss.getSheetByName(CONFIG.ATTENDANCE);
+
+  if (!students || !attendance) {
+    return jsonResponse({
+      success: false,
+      message: "Run setup first"
+    });
+  }
+
+  const studentData = students.getDataRange().getValues();
+
+  let student = null;
+
+  // Find registered card
+  for (let i = 1; i < studentData.length; i++) {
+
+    const registeredUID = normalizeUID(studentData[i][0]);
+
+    if (registeredUID && registeredUID === uid) {
+      student = studentData[i];
+      break;
+    }
+  }
+
+  // Unknown card
+  if (!student) {
+
+    return jsonResponse({
+      success: false,
+      message: "Unknown card",
+      uid: uid
+    });
+  }
+
+  // Duplicate scan protection
+  const props = PropertiesService.getScriptProperties();
+
+  const lastKey = "LAST_SCAN_" + uid;
+
+  const nowMs = Date.now();
+
+  const previousScan = Number(
+    props.getProperty(lastKey) || 0
+  );
+
+  if (nowMs - previousScan < CONFIG.COOLDOWN_MS) {
+
+    return jsonResponse({
+      success: false,
+      message: "Please wait before scanning again"
+    });
+  }
+
+  const now = new Date();
+  const today = getToday();
+
+  const rows = attendance.getDataRange().getValues();
+
+  let existingRow = -1;
+
+  // Find today's existing attendance row
+  for (let i = 1; i < rows.length; i++) {
+
+    const rowUID = normalizeUID(rows[i][2]);
+
+    if (!rowUID || rowUID !== uid) continue;
+
+    const dateValue = rows[i][0];
+
+    if (!(dateValue instanceof Date)) continue;
+
+    const rowDate = Utilities.formatDate(
+      dateValue,
+      CONFIG.TIMEZONE,
+      "yyyy-MM-dd"
+    );
+
+    if (rowDate === today) {
+      existingRow = i + 1;
+      break;
+    }
+  }
+
+  const studentID = student[1];
+  const firstName = student[2];
+  const lastName = student[3];
+  const studentClass = student[4];
+  const phone = student[5];
+
+  let status;
+
+  // FIRST SCAN = IN
+  if (existingRow === -1) {
+
+    status = "IN";
+
+    attendance.appendRow([
+      now,
+      now,
+      uid,
+      studentID,
+      firstName,
+      lastName,
+      studentClass,
+      phone,
+      status
+    ]);
+
+    const rowNumber = attendance.getLastRow();
+
+    attendance.getRange(rowNumber, 1)
+      .setNumberFormat("yyyy-mm-dd");
+
+    attendance.getRange(rowNumber, 2)
+      .setNumberFormat("HH:mm:ss");
+
+  }
+
+  // SECOND SCAN = OUT
+  else {
+
+    const oldStatus = attendance
+      .getRange(existingRow, 9)
+      .getValue();
+
+    status = oldStatus === "IN" ? "OUT" : "IN";
+
+    attendance.getRange(existingRow, 2)
+      .setValue(now)
+      .setNumberFormat("HH:mm:ss");
+
+    attendance.getRange(existingRow, 9)
+      .setValue(status);
+  }
+
+  // Colour status
+  const statusCell = existingRow === -1
+    ? attendance.getRange(attendance.getLastRow(), 9)
+    : attendance.getRange(existingRow, 9);
+
+  statusCell
+    .setBackground(status === "IN" ? "#00B050" : "#F44336")
+    .setFontColor("#FFFFFF");
+
+  props.setProperty(lastKey, String(nowMs));
+
+  updateAbsentList();
+
+  SpreadsheetApp.flush();
+
+  return jsonResponse({
+    success: true,
+    name: firstName + " " + lastName,
+    studentID: studentID,
+    status: status,
+    message: firstName + " " + lastName + " Punched " + status
+  });
+}
+
+// ========== UPDATE ABSENT STUDENTS ==========
+function updateAbsentList() {
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  const students = ss.getSheetByName(CONFIG.STUDENTS);
+  const attendance = ss.getSheetByName(CONFIG.ATTENDANCE);
+  const absent = ss.getSheetByName(CONFIG.ABSENT);
+
+  if (!students || !attendance || !absent) return;
+
+  const today = getToday();
+
+  const studentData = students.getDataRange().getValues();
+  const attendanceData = attendance.getDataRange().getValues();
+
+  const attendedUIDs = new Set();
+
+  for (let i = 1; i < attendanceData.length; i++) {
+
+    const uid = normalizeUID(attendanceData[i][2]);
+
+    if (!uid) continue;
+
+    const dateValue = attendanceData[i][0];
+
+    if (!(dateValue instanceof Date)) continue;
+
+    const rowDate = Utilities.formatDate(
+      dateValue,
+      CONFIG.TIMEZONE,
+      "yyyy-MM-dd"
+    );
+
+    if (rowDate === today) {
+      attendedUIDs.add(uid);
+    }
+  }
+
+  const absentRows = [];
+
+  for (let i = 1; i < studentData.length; i++) {
+
+    const uid = normalizeUID(studentData[i][0]);
+
+    if (!uid) continue;
+
+    if (!attendedUIDs.has(uid)) {
+
+      absentRows.push([
+        studentData[i][1],
+        studentData[i][2],
+        studentData[i][3],
+        studentData[i][4],
+        studentData[i][5]
+      ]);
+    }
+  }
+
+  const oldLastRow = absent.getLastRow();
+
+  if (oldLastRow > 1) {
+
+    absent.getRange(
+      2, 1, oldLastRow - 1, 5
+    ).clearContent();
+  }
+
+  if (absentRows.length > 0) {
+
+    absent.getRange(
+      2, 1, absentRows.length, 5
+    ).setValues(absentRows);
+  }
+
+  SpreadsheetApp.flush();
+}
